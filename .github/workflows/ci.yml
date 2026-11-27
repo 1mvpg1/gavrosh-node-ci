@@ -27,3 +27,30 @@ jobs:
           name: build
           path: dist/
           if-no-files-found: error
+
+      - name: Deploy to EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY_B64: ${{ secrets.EC2_SSH_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s' "$EC2_SSH_KEY_B64" | base64 -d > ~/.ssh/ec2-key
+          chmod 600 ~/.ssh/ec2-key
+          trap 'rm -f ~/.ssh/ec2-key' EXIT
+          ssh-keyscan -T 15 -t ed25519 "$EC2_HOST" > ~/.ssh/known_hosts 2>/dev/null
+          ssh-keygen -lf ~/.ssh/known_hosts | grep -F 'SHA256:5upF6+jCkde0g/LjwB7Y3+iWbeO2X4PqKe/Wc7Dr+zE'
+          ssh -i ~/.ssh/ec2-key -o StrictHostKeyChecking=yes "$EC2_USER@$EC2_HOST" 'mkdir -p ~/nodeapp'
+          rsync -az --exclude=.git --exclude=node_modules -e 'ssh -i ~/.ssh/ec2-key -o StrictHostKeyChecking=yes' ./ "$EC2_USER@$EC2_HOST:~/nodeapp/"
+          ssh -i ~/.ssh/ec2-key -o StrictHostKeyChecking=yes "$EC2_USER@$EC2_HOST" <<'EOF'
+          set -eu
+          cd ~/nodeapp
+          npm install --omit=dev
+          printf '%s\n' '[Unit]' 'Description=Node CI demo' 'After=network.target' '[Service]' 'User=ubuntu' 'WorkingDirectory=/home/ubuntu/nodeapp' 'ExecStart=/usr/bin/node /home/ubuntu/nodeapp/index.js' 'Restart=on-failure' '[Install]' 'WantedBy=multi-user.target' | sudo tee /etc/systemd/system/nodeapp.service > /dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now nodeapp.service
+          sudo systemctl restart nodeapp.service
+          sudo systemctl is-active --quiet nodeapp.service
+          curl --fail --retry 5 --retry-delay 1 --retry-connrefused http://127.0.0.1:3000/
+          EOF
