@@ -1,38 +1,60 @@
-name: Node.js CI
-
+name: Node.js Docker CI/CD
 on:
   push:
     branches: [main]
-
 permissions:
   contents: read
-
+concurrency:
+  group: ec2-deploy
+  cancel-in-progress: false
 jobs:
-  build:
+  build-and-deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Install dependencies
-        run: npm install
-      - name: Build
-        run: npm run build
+      - name: Install dependencies and build
+        run: |
+          npm ci
+          npm run build
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: build
           path: dist/
           if-no-files-found: error
-
-      - name: Deploy to EC2
+      - name: Generate image tags
+        id: image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          tag="$(git rev-parse --short=7 HEAD)"
+          image="${DOCKERHUB_USERNAME}/nodeapp"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Build and publish image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.image.outputs.image }}:${{ steps.image.outputs.tag }}
+            ${{ steps.image.outputs.image }}:main
+      - name: Deploy with Docker Compose
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
           EC2_SSH_KEY_B64: ${{ secrets.EC2_SSH_KEY_B64 }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_TAG: ${{ steps.image.outputs.tag }}
         run: |
           set -euo pipefail
           install -d -m 700 ~/.ssh
@@ -41,16 +63,19 @@ jobs:
           trap 'rm -f ~/.ssh/ec2-key' EXIT
           ssh-keyscan -T 15 -t ed25519 "$EC2_HOST" > ~/.ssh/known_hosts 2>/dev/null
           ssh-keygen -lf ~/.ssh/known_hosts | grep -F 'SHA256:5upF6+jCkde0g/LjwB7Y3+iWbeO2X4PqKe/Wc7Dr+zE'
-          ssh -i ~/.ssh/ec2-key -o StrictHostKeyChecking=yes "$EC2_USER@$EC2_HOST" 'mkdir -p ~/nodeapp'
-          rsync -az --exclude=.git --exclude=node_modules -e 'ssh -i ~/.ssh/ec2-key -o StrictHostKeyChecking=yes' ./ "$EC2_USER@$EC2_HOST:~/nodeapp/"
-          ssh -i ~/.ssh/ec2-key -o StrictHostKeyChecking=yes "$EC2_USER@$EC2_HOST" <<'EOF'
-          set -eu
-          cd ~/nodeapp
-          npm install --omit=dev
-          printf '%s\n' '[Unit]' 'Description=Node CI demo' 'After=network.target' '[Service]' 'User=ubuntu' 'WorkingDirectory=/home/ubuntu/nodeapp' 'ExecStart=/usr/bin/node /home/ubuntu/nodeapp/index.js' 'Restart=on-failure' '[Install]' 'WantedBy=multi-user.target' | sudo tee /etc/systemd/system/nodeapp.service > /dev/null
-          sudo systemctl daemon-reload
-          sudo systemctl enable --now nodeapp.service
-          sudo systemctl restart nodeapp.service
-          sudo systemctl is-active --quiet nodeapp.service
-          curl --fail --retry 5 --retry-delay 1 --retry-connrefused http://127.0.0.1:3000/
+          ssh -i ~/.ssh/ec2-key -o StrictHostKeyChecking=yes "$EC2_USER@$EC2_HOST" 'mkdir -p ~/nodeapp-compose'
+          scp -i ~/.ssh/ec2-key -o StrictHostKeyChecking=yes docker-compose.yml "$EC2_USER@$EC2_HOST:~/nodeapp-compose/"
+          ssh -i ~/.ssh/ec2-key -o StrictHostKeyChecking=yes "$EC2_USER@$EC2_HOST" "DOCKERHUB_USERNAME='$DOCKERHUB_USERNAME' IMAGE_TAG='$IMAGE_TAG' bash -s" <<'EOF'
+          set -euo pipefail
+          cd ~/nodeapp-compose
+          if [ ! -f .env ]; then
+            umask 077
+            printf 'POSTGRES_PASSWORD=%s\n' "$(openssl rand -hex 32)" > .env
+          fi
+          compose() { sudo env "DOCKERHUB_USERNAME=$DOCKERHUB_USERNAME" "IMAGE_TAG=$IMAGE_TAG" docker compose --env-file /home/ubuntu/nodeapp-compose/.env -p nodeapp -f /home/ubuntu/nodeapp-compose/docker-compose.yml "$@"; }
+          compose pull
+          sudo systemctl disable --now nodeapp.service || true
+          compose up -d --no-build --wait --wait-timeout 180
+          compose ps
+          curl -fsS --retry 10 --retry-delay 2 --retry-connrefused http://127.0.0.1:3000/
           EOF
